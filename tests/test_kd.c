@@ -36,11 +36,18 @@ struct fake_host {
     unsigned allocs;
     unsigned frees;
     unsigned dma_maps;
+    unsigned dma_allocs;
     unsigned event_signals;
     unsigned mutex_locks;
     unsigned workers;
+    unsigned log_calls;
+    unsigned netdev_regs;
+    unsigned blkdev_regs;
     uint64_t now;
     struct fake_worker *last_worker;
+    char last_log[32];
+    struct kd_netdev *last_netdev;
+    struct kd_blkdev *last_blkdev;
 };
 
 static struct fake_host g_fake;
@@ -85,6 +92,46 @@ static void fake_dma_unmap(void *ctx, uint64_t dma, size_t len,
     (void)dma;
     (void)len;
     (void)dir;
+}
+
+static bool fake_dma_alloc(void *ctx, size_t size, size_t align,
+                           void **cpu, uint64_t *dma)
+{
+    struct fake_host *fake = ctx;
+    void *ptr = malloc(size);
+
+    (void)align;
+    if (ptr == NULL)
+        return false;
+    fake->dma_allocs++;
+    *cpu = ptr;
+    *dma = (uint64_t)(uintptr_t)ptr + 0x20000ULL;
+    return true;
+}
+
+static void fake_dma_free(void *ctx, void *cpu, uint64_t dma, size_t size)
+{
+    (void)ctx;
+    (void)dma;
+    (void)size;
+    free(cpu);
+}
+
+static void fake_log(void *ctx, const char *text)
+{
+    struct fake_host *fake = ctx;
+    size_t i = 0U;
+
+    fake->log_calls++;
+    if (text == NULL) {
+        fake->last_log[0] = '\0';
+        return;
+    }
+    while (i + 1U < sizeof(fake->last_log) && text[i] != '\0') {
+        fake->last_log[i] = text[i];
+        i++;
+    }
+    fake->last_log[i] = '\0';
 }
 
 static void *fake_event_create(void *ctx)
@@ -183,12 +230,49 @@ static void fake_worker_destroy(void *ctx, void *handle)
     free(handle);
 }
 
+static bool fake_netdev_register(void *ctx, struct kd_netdev *dev)
+{
+    struct fake_host *fake = ctx;
+
+    fake->netdev_regs++;
+    fake->last_netdev = dev;
+    return true;
+}
+
+static void fake_netdev_unregister(void *ctx, struct kd_netdev *dev)
+{
+    struct fake_host *fake = ctx;
+
+    (void)dev;
+    fake->netdev_regs--;
+}
+
+static bool fake_blkdev_register(void *ctx, struct kd_blkdev *dev)
+{
+    struct fake_host *fake = ctx;
+
+    fake->blkdev_regs++;
+    fake->last_blkdev = dev;
+    return true;
+}
+
+static void fake_blkdev_unregister(void *ctx, struct kd_blkdev *dev)
+{
+    struct fake_host *fake = ctx;
+
+    (void)dev;
+    fake->blkdev_regs--;
+}
+
 static const struct kd_host_ops g_ops = {
     .alloc = fake_alloc,
     .free = fake_free,
     .now_ns = fake_now_ns,
+    .log = fake_log,
     .dma_map = fake_dma_map,
     .dma_unmap = fake_dma_unmap,
+    .dma_alloc = fake_dma_alloc,
+    .dma_free = fake_dma_free,
     .event_create = fake_event_create,
     .event_destroy = fake_event_destroy,
     .event_wait = fake_event_wait,
@@ -199,6 +283,10 @@ static const struct kd_host_ops g_ops = {
     .mutex_unlock = fake_mutex_unlock,
     .worker_create = fake_worker_create,
     .worker_destroy = fake_worker_destroy,
+    .netdev_register = fake_netdev_register,
+    .netdev_unregister = fake_netdev_unregister,
+    .blkdev_register = fake_blkdev_register,
+    .blkdev_unregister = fake_blkdev_unregister,
 };
 
 static void worker_entry(void *arg)
@@ -237,6 +325,100 @@ static const struct kd_irq_ops g_irq_ops = {
     .free = fake_irq_free,
 };
 
+static unsigned g_net_tx_segments;
+static size_t g_net_tx_total;
+
+static int fake_net_tx(void *ctx, const struct kd_net_segment *segments,
+                       size_t segment_count, size_t total_len)
+{
+    (void)ctx;
+    (void)segments;
+    g_net_tx_segments += (unsigned)segment_count;
+    g_net_tx_total += total_len;
+    return 0;
+}
+
+static int fake_net_poll_rx(void *ctx, uint8_t *frame, size_t maxlen)
+{
+    (void)ctx;
+    if (maxlen == 0U)
+        return 0;
+    frame[0] = 0xAAU;
+    return 1;
+}
+
+static const struct kd_netdev_ops g_net_ops = {
+    .tx = fake_net_tx,
+    .poll_rx = fake_net_poll_rx,
+};
+
+static uint64_t g_blk_sector_count = 128U;
+static uint32_t g_blk_sector_size = 512U;
+
+static int fake_blk_read(void *ctx, uint64_t sector, void *buf,
+                         uint32_t count)
+{
+    (void)ctx;
+    (void)sector;
+    (void)count;
+    if (buf != NULL)
+        *(uint8_t *)buf = 0x5AU;
+    return 0;
+}
+
+static int fake_blk_write(void *ctx, uint64_t sector, const void *buf,
+                          uint32_t count)
+{
+    (void)ctx;
+    (void)sector;
+    (void)buf;
+    (void)count;
+    return 0;
+}
+
+static int fake_blk_flush(void *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
+static uint64_t fake_blk_count(void *ctx)
+{
+    (void)ctx;
+    return g_blk_sector_count;
+}
+
+static uint32_t fake_blk_size(void *ctx)
+{
+    (void)ctx;
+    return g_blk_sector_size;
+}
+
+static const struct kd_blkdev_ops g_blk_ops = {
+    .read = fake_blk_read,
+    .write = fake_blk_write,
+    .flush = fake_blk_flush,
+    .sector_count = fake_blk_count,
+    .sector_size = fake_blk_size,
+};
+
+static unsigned g_bus_probes;
+
+static bool fake_bus_match(const struct kd_device *dev,
+                           const struct kd_driver *drv)
+{
+    (void)drv;
+    return dev->id == 7U;
+}
+
+static int fake_bus_probe(struct kd_device *dev, const struct kd_driver *drv)
+{
+    (void)drv;
+    g_bus_probes++;
+    dev->driver_data = dev;
+    return 0;
+}
+
 int main(void)
 {
     struct kd_host host = {
@@ -256,6 +438,14 @@ int main(void)
         .ops = &g_irq_ops,
         .ctx = NULL,
     };
+    struct kd_netdev netdev = { 0 };
+    struct kd_blkdev blkdev = { 0 };
+    struct kd_bus bus = { 0 };
+    struct kd_device busdev;
+    struct kd_driver busdrv = { 0 };
+    struct kd_net_segment segment;
+    uint8_t frame[8];
+    void *cpu = NULL;
     uint64_t dma = 0U;
     int local;
 
@@ -269,6 +459,18 @@ int main(void)
     CHECK(dma == (uint64_t)(uintptr_t)&local + 0x10000ULL);
     CHECK(g_fake.dma_maps == 1U);
     kd_dma_unmap(&host, dma, sizeof(local), KD_DMA_TO_DEVICE);
+    CHECK(kd_dma_alloc(&host, 64U, 16U, &cpu, &dma));
+    CHECK(cpu != NULL);
+    CHECK(g_fake.dma_allocs == 1U);
+    kd_dma_free(&host, cpu, dma, 64U);
+    kd_log(&host, "hello");
+    CHECK(g_fake.log_calls == 1U);
+    CHECK(g_fake.last_log[0] == 'h');
+    kd_log_hex64(&host, 0x1234ULL);
+    CHECK(g_fake.log_calls == 2U);
+    CHECK(g_fake.last_log[2] == '0');
+    CHECK(g_fake.last_log[16] == '3');
+    CHECK(g_fake.last_log[17] == '4');
 
     event = kd_event_create(&host);
     CHECK(event != NULL);
@@ -306,6 +508,56 @@ int main(void)
     CHECK(g_irq_acks == 1U);
     kd_irq_free(&irq);
     CHECK(g_irq_frees == 1U);
+
+    netdev.ops = &g_net_ops;
+    netdev.ctx = NULL;
+    netdev.mtu = 1500U;
+    CHECK(kd_netdev_register(&host, &netdev) == KD_OK);
+    CHECK(netdev.registered);
+    CHECK(g_fake.netdev_regs == 1U);
+    CHECK(g_fake.last_netdev == &netdev);
+    segment.data = "abc";
+    segment.len = 3U;
+    CHECK(kd_netdev_tx(&netdev, &segment, 1U, 3U) == KD_OK);
+    CHECK(g_net_tx_segments == 1U);
+    CHECK(g_net_tx_total == 3U);
+    CHECK(kd_netdev_poll_rx(&netdev, frame, sizeof(frame)) == 1);
+    CHECK(frame[0] == 0xAAU);
+    kd_netdev_unregister(&netdev);
+    CHECK(!netdev.registered);
+    CHECK(g_fake.netdev_regs == 0U);
+
+    blkdev.ops = &g_blk_ops;
+    blkdev.ctx = NULL;
+    CHECK(kd_blkdev_register(&host, &blkdev) == KD_OK);
+    CHECK(blkdev.registered);
+    CHECK(g_fake.blkdev_regs == 1U);
+    CHECK(kd_blkdev_read(&blkdev, 0U, frame, 1U) == 0);
+    CHECK(frame[0] == 0x5AU);
+    CHECK(kd_blkdev_write(&blkdev, 0U, frame, 1U) == 0);
+    CHECK(kd_blkdev_flush(&blkdev) == 0);
+    CHECK(kd_blkdev_sector_count(&blkdev) == 128U);
+    CHECK(kd_blkdev_sector_size(&blkdev) == 512U);
+    kd_blkdev_unregister(&blkdev);
+    CHECK(!blkdev.registered);
+    CHECK(g_fake.blkdev_regs == 0U);
+
+    CHECK(kd_bus_init(&bus, &host, "test-bus"));
+    kd_device_init(&busdev, "test-device", 7U, &irq, &local);
+    busdrv.name = "test-driver";
+    busdrv.match = fake_bus_match;
+    busdrv.probe = fake_bus_probe;
+    CHECK(kd_bus_register_device(&bus, &busdev));
+    CHECK(!busdev.bound);
+    CHECK(kd_bus_register_driver(&bus, &busdrv));
+    CHECK(busdev.bound);
+    CHECK(busdev.host == &host);
+    CHECK(g_bus_probes == 1U);
+    CHECK(busdev.driver == &busdrv);
+    CHECK(busdrv.bus == &bus);
+    CHECK(kd_bus_unregister_device(&bus, &busdev));
+    CHECK(busdev.bus == NULL);
+    CHECK(kd_bus_unregister_driver(&bus, &busdrv));
 
     CHECK(!kd_host_valid(NULL));
     CHECK(kd_alloc(NULL, 8U) == NULL);
