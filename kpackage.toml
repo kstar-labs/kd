@@ -1,0 +1,19 @@
+[package]
+name = "kd"
+version = "0.1.0"
+license = "MIT"
+contract = "kd-host-1"
+repository = "https://github.com/kstar-labs/kd"
+include = ["include"]
+
+[support]
+arch = ["any"]
+platform = ["any"]
+
+[[artifact]]
+from = "include/kd.h"
+to = "include/kd.h"
+
+[[dependency]]
+name = "ktypes"
+version = "^0.1"
